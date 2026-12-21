@@ -1,0 +1,221 @@
+<!doctype html>
+<html>
+<head>
+  
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <style>
+    :root { color-scheme: light; }
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; padding: 18px; background: #f3f5f8; color: #18202a; }
+    main { max-width: 620px; margin: auto; }
+    h1 { font-size: 25px; margin: 8px 0; }
+    .sub { color: #586575; margin: 0 0 16px; }
+    .panel { background: white; border-radius: 16px; padding: 15px; box-shadow: 0 2px 12px #0000000d; margin: 12px 0; }
+    video { width: 100%; max-height: 58vh; object-fit: cover; background: #111; border-radius: 12px; }
+    button { border: 0; border-radius: 12px; padding: 13px 16px; font-size: 16px; font-weight: 650; background: #1769d2; color: white; margin: 6px 5px 4px 0; }
+    button.secondary { background: #e8edf4; color: #18202a; }
+    button:disabled { opacity: .45; }
+    .stats { display: grid; grid-template-columns: repeat(3,1fr); gap: 8px; text-align: center; }
+    .stat { background: #f2f5f9; border-radius: 10px; padding: 10px 4px; }
+    .num { font-size: 23px; font-weight: 750; display:block; }
+    #status { font-weight: 650; min-height: 24px; }
+    label { display:block; font-size: 13px; color:#586575; margin: 10px 0 5px; }
+    input { box-sizing: border-box; width:100%; padding:12px; border:1px solid #ccd4df; border-radius:10px; font-size:16px; }
+    .hint { color:#667386; font-size:13px; line-height:1.4; }
+    canvas { display:none; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Pokémon Code Scanner</h1>
+  <p class="sub">Scan a card, capture its printed set name, and send the code to your Google Sheet.</p>
+  <label for="apiUrl">Google Sheets connection URL</label>
+  <input id="apiUrl" autocomplete="url" placeholder="Paste your Apps Script Web App URL here">
+  <p class="hint">This is the Web App URL ending in /exec. It is saved only in this browser.</p>
+
+  <section class="panel">
+    <video id="video" playsinline autoplay muted></video>
+    <canvas id="canvas"></canvas>
+    <div>
+      <button id="start">Start camera</button>
+      <button id="stop" class="secondary" disabled>Stop</button>
+      <button id="capture" class="secondary" disabled>Capture card / retry OCR</button>
+    </div>
+    <p class="hint">Place one whole card in view, with the QR code visible and minimal glare. Keep the card steady until it beeps.</p>
+    <div id="status">Camera is off.</div>
+  </section>
+
+  <section class="panel">
+    <div class="stats">
+      <div class="stat"><span class="num" id="total">0</span>Total saved</div>
+      <div class="stat"><span class="num" id="dupes">0</span>Duplicates</div>
+      <div class="stat"><span class="num" id="errors">0</span>Errors</div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <label for="code">Redemption code (editable)</label>
+    <input id="code" autocomplete="off" placeholder="Waiting for QR code">
+    <label for="setName">Set name (editable)</label>
+    <input id="setName" autocomplete="off" placeholder="OCR will try to identify the set">
+    <label for="ocr">OCR text (for troubleshooting)</label>
+    <input id="ocr" autocomplete="off" placeholder="Captured card text">
+    <button id="save" disabled>Save to Google Sheets</button>
+    <button id="refresh" class="secondary">Refresh totals</button>
+  </section>
+  <p class="hint">Privacy: card images are processed in your browser and are not uploaded. Only the code, set name, and OCR text are sent to the spreadsheet.</p>
+</main>
+
+<script>
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d', {willReadFrequently:true});
+const statusEl = document.getElementById('status');
+let stream = null, scanning = false, busy = false, lastCode = '', lastSeenAt = 0, audioCtx = null;
+const savedApiUrl = localStorage.getItem('pokemonScannerApiUrl') || '';
+document.getElementById('apiUrl').value = savedApiUrl;
+document.getElementById('apiUrl').addEventListener('change', () => { localStorage.setItem('pokemonScannerApiUrl', document.getElementById('apiUrl').value.trim()); refreshStats(); });
+
+function status(s) { statusEl.textContent = s; }
+function beep() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.frequency.value = 880; gain.gain.value = 0.08;
+    osc.start(); osc.stop(audioCtx.currentTime + 0.12);
+  } catch(e) {}
+}
+function parseCode(raw) {
+  let s = String(raw || '').trim();
+  try {
+    if (/^https?:\/\//i.test(s)) {
+      const u = new URL(s);
+      const candidates = ['code','redeem','redemptionCode','tcgCode'];
+      for (const k of candidates) if (u.searchParams.get(k)) return u.searchParams.get(k).trim();
+      const m = decodeURIComponent(u.pathname + u.search).match(/[A-Z0-9]{3,5}(?:-[A-Z0-9]{3,5}){2,4}/i);
+      if (m) return m[0];
+    }
+  } catch(e) {}
+  const m = s.match(/[A-Z0-9]{3,5}(?:-[A-Z0-9]{3,5}){2,4}/i);
+  return m ? m[0].toUpperCase() : s;
+}
+function identifySet(text) {
+  const t = (text || '').toLowerCase().replace(/\s+/g,' ');
+  const known = [
+    ['Mega Evolution — Pitch Black','pitch black'],
+    ['Mega Evolution — Pitch Black','mega evolution'],
+    ['Sword & Shield — Chilling Reign','chilling reign'],
+    ['Scarlet & Violet — Stellar Crown','stellar crown'],
+    ['Scarlet & Violet','scarlet & violet'],
+    ['Scarlet & Violet','scarlet and violet']
+  ];
+  for (const [name, key] of known) if (t.includes(key)) return name;
+  const m = text.match(/(?:Scarlet\s*(?:&|and)\s*Violet|Sword\s*&\s*Shield|Mega Evolution)[^\n]{0,45}/i);
+  return m ? m[0].trim() : 'Review needed';
+}
+async function runOCR() {
+  if (!video.videoWidth) return;
+  status('Reading card text…');
+  canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+  ctx.drawImage(video,0,0);
+  try {
+    const result = await Tesseract.recognize(canvas, 'eng');
+    const text = result.data.text || '';
+    document.getElementById('ocr').value = text.replace(/\s+/g,' ').trim().slice(0,1000);
+    const set = identifySet(text);
+    if (set !== 'Review needed') document.getElementById('setName').value = set;
+    else if (!document.getElementById('setName').value) document.getElementById('setName').value = set;
+    status('Card text captured. Check the set name before saving.');
+  } catch(e) {
+    status('OCR could not read the set name. You can enter it manually.');
+  }
+}
+function scanFrame() {
+  if (!scanning || busy || !video.videoWidth) { if(scanning) requestAnimationFrame(scanFrame); return; }
+  canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+  ctx.drawImage(video,0,0,canvas.width,canvas.height);
+  const frame = ctx.getImageData(0,0,canvas.width,canvas.height);
+  const qr = jsQR(frame.data, frame.width, frame.height, {inversionAttempts:'attemptBoth'});
+  if (qr && qr.data) {
+    const code = parseCode(qr.data);
+    const now = Date.now();
+    if (code && (code !== lastCode || now - lastSeenAt > 5000)) {
+      lastCode = code; lastSeenAt = now; busy = true;
+      document.getElementById('code').value = code;
+      document.getElementById('save').disabled = false;
+      beep();
+      status('QR found. Reading the full card…');
+      runOCR().finally(() => { busy = false; });
+    }
+  }
+  requestAnimationFrame(scanFrame);
+}
+document.getElementById('start').onclick = async () => {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
+    video.srcObject = stream; await video.play();
+    scanning = true;
+    document.getElementById('start').disabled = true;
+    document.getElementById('stop').disabled = false;
+    document.getElementById('capture').disabled = false;
+    status('Scanning for a QR code…');
+    requestAnimationFrame(scanFrame);
+  } catch(e) { status('Camera access failed. Open this web app over HTTPS and allow camera access.'); }
+};
+document.getElementById('stop').onclick = () => {
+  scanning = false;
+  if (stream) stream.getTracks().forEach(t=>t.stop());
+  stream = null; video.srcObject = null;
+  document.getElementById('start').disabled = false;
+  document.getElementById('stop').disabled = true;
+  document.getElementById('capture').disabled = true;
+  status('Camera stopped.');
+};
+document.getElementById('capture').onclick = () => runOCR();
+function callApi(params) {
+  return new Promise((resolve, reject) => {
+    const base = document.getElementById('apiUrl').value.trim();
+    if (!/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec$/.test(base)) return reject(new Error('Paste a valid Google Apps Script Web App URL ending in /exec above.'));
+    const callback = 'pokemonCb_' + Date.now() + '_' + Math.floor(Math.random()*100000);
+    const script = document.createElement('script');
+    const timer = setTimeout(() => finish(new Error('The Google Sheets connection timed out.')), 15000);
+    function finish(err, data) { clearTimeout(timer); delete window[callback]; script.remove(); err ? reject(err) : resolve(data); }
+    window[callback] = data => finish(null, data);
+    script.onerror = () => finish(new Error('Could not reach Google Sheets. Check the Web App URL and deployment access.'));
+    const query = new URLSearchParams({...params, callback});
+    script.src = base + '?' + query.toString();
+    document.body.appendChild(script);
+  });
+}
+document.getElementById('save').onclick = async () => {
+  const code = document.getElementById('code').value.trim();
+  if (!code) return;
+  document.getElementById('save').disabled = true;
+  status('Saving to Google Sheets…');
+  try {
+    const res = await callApi({action:'save', code, setName:document.getElementById('setName').value, ocrText:document.getElementById('ocr').value});
+    if (!res.ok) throw new Error(res.error || 'Save failed.');
+    if (res.duplicate) { document.getElementById('dupes').textContent = Number(document.getElementById('dupes').textContent)+1; status('Duplicate detected — not added.'); }
+    else { status('Saved successfully. Ready for the next card.'); }
+    document.getElementById('code').value = '';
+    document.getElementById('setName').value = '';
+    document.getElementById('ocr').value = '';
+    refreshStats(); lastCode = '';
+  } catch(err) { status('Save failed: ' + err.message); document.getElementById('save').disabled = false; }
+};
+function refreshStats() {
+  if (!document.getElementById('apiUrl').value.trim()) return;
+  callApi({action:'stats'}).then(s => {
+    if (!s.ok) throw new Error(s.error || 'Stats unavailable');
+    document.getElementById('total').textContent = s.total;
+    document.getElementById('dupes').textContent = s.duplicates;
+    document.getElementById('errors').textContent = s.errors;
+  }).catch(err => status('Sheets connection: ' + err.message));
+}
+document.getElementById('refresh').onclick = refreshStats;
+refreshStats();
+</script>
+</body>
+</html>
