@@ -29,7 +29,7 @@
 <body>
 <main>
   <h1>Pokémon Code Scanner</h1>
-  <p class="sub">Scan a card, capture its printed set name, and send the code to your Google Sheet.</p>
+  <p class="sub">Scan a card, identify its set from the printed set ID or name, and send the code to your Google Sheet.</p>
   <label for="apiUrl">Google Sheets connection URL</label>
   <input id="apiUrl" autocomplete="url" placeholder="Paste your Apps Script Web App URL here">
   <p class="hint">This is the Web App URL ending in /exec. It is saved only in this browser.</p>
@@ -58,7 +58,7 @@
     <label for="code">Redemption code (editable)</label>
     <input id="code" autocomplete="off" placeholder="Waiting for QR code">
     <label for="setName">Set name (editable)</label>
-    <input id="setName" autocomplete="off" placeholder="OCR will try to identify the set">
+    <input id="setName" autocomplete="off" placeholder="Set ID/name recognition will try to identify the set">
     <label for="ocr">OCR text (for troubleshooting)</label>
     <input id="ocr" autocomplete="off" placeholder="Captured card text">
     <button id="save" disabled>Save to Google Sheets</button>
@@ -102,18 +102,52 @@ function parseCode(raw) {
   return m ? m[0].toUpperCase() : s;
 }
 function identifySet(text) {
-  const t = (text || '').toLowerCase().replace(/\s+/g,' ');
-  const known = [
-    ['Mega Evolution — Pitch Black','pitch black'],
-    ['Mega Evolution — Pitch Black','mega evolution'],
-    ['Sword & Shield — Chilling Reign','chilling reign'],
-    ['Scarlet & Violet — Stellar Crown','stellar crown'],
-    ['Scarlet & Violet','scarlet & violet'],
-    ['Scarlet & Violet','scarlet and violet']
+  const raw = String(text || '');
+  const upper = raw.toUpperCase();
+  // OCR often inserts spaces or punctuation into the small printed set ID.
+  // Compare a compact version of the OCR output against IDs verified from
+  // the user's sample cards. Add new IDs here as more card layouts are tested.
+  const compact = upper.replace(/[^A-Z0-9]/g, '');
+  const byId = [
+    ['ENME5BST', 'Mega Evolution — Pitch Black'],
+    ['ENME4BST', 'Mega Evolution — Chaos Rising'],
+    ['ENSV10BST', 'Scarlet & Violet — Destined Rivals'],
+    ['ENME1BST', 'Mega Evolution'],
+    ['ENSV5BST', 'Scarlet & Violet — Temporal Forces'],
+    ['ENSV3P5BST', 'Scarlet & Violet — 151'],
+    ['ENSWSH6BST0', 'Sword & Shield — Chilling Reign'],
+    ['ENSWSH11BST2', 'Sword & Shield — Lost Origin'],
+    ['ENSV1BST', 'Scarlet & Violet'],
+    ['ENSV7BST', 'Scarlet & Violet — Stellar Crown'],
+    ['ENZSV10P5BST', 'Scarlet & Violet — Black Bolt']
   ];
-  for (const [name, key] of known) if (t.includes(key)) return name;
-  const m = text.match(/(?:Scarlet\s*(?:&|and)\s*Violet|Sword\s*&\s*Shield|Mega Evolution)[^\n]{0,45}/i);
-  return m ? m[0].trim() : 'Review needed';
+  for (const [id, name] of byId) {
+    if (compact.includes(id)) {
+      return {name, method: 'set identifier ' + id};
+    }
+  }
+
+  // Fall back to the printed expansion name when OCR can read it.
+  const t = raw.toLowerCase().replace(/\s+/g, ' ');
+  const byName = [
+    ['Mega Evolution — Pitch Black', 'pitch black'],
+    ['Mega Evolution — Chaos Rising', 'chaos rising'],
+    ['Scarlet & Violet — Destined Rivals', 'destined rivals'],
+    ['Scarlet & Violet — Temporal Forces', 'temporal forces'],
+    ['Scarlet & Violet — Stellar Crown', 'stellar crown'],
+    ['Scarlet & Violet — Black Bolt', 'black bolt'],
+    ['Scarlet & Violet — 151', 'scarlet & violet—151'],
+    ['Scarlet & Violet — 151', 'scarlet & violet — 151'],
+    ['Sword & Shield — Chilling Reign', 'chilling reign'],
+    ['Sword & Shield — Lost Origin', 'lost origin'],
+    ['Mega Evolution', 'mega evolution'],
+    ['Scarlet & Violet', 'scarlet & violet'],
+    ['Scarlet & Violet', 'scarlet and violet']
+  ];
+  for (const [name, key] of byName) {
+    if (t.includes(key)) return {name, method: 'printed set name'};
+  }
+  return {name: 'Review needed', method: 'not recognized'};
 }
 async function runOCR() {
   if (!video.videoWidth) return;
@@ -124,10 +158,16 @@ async function runOCR() {
     const result = await Tesseract.recognize(canvas, 'eng');
     const text = result.data.text || '';
     document.getElementById('ocr').value = text.replace(/\s+/g,' ').trim().slice(0,1000);
-    const set = identifySet(text);
-    if (set !== 'Review needed') document.getElementById('setName').value = set;
-    else if (!document.getElementById('setName').value) document.getElementById('setName').value = set;
-    status('Card text captured. Check the set name before saving.');
+    const identified = identifySet(text);
+    if (identified.name !== 'Review needed') {
+      document.getElementById('setName').value = identified.name;
+      status('Set identified by ' + identified.method + '. Check it before saving.');
+    } else {
+      if (!document.getElementById('setName').value) {
+        document.getElementById('setName').value = identified.name;
+      }
+      status('Set not recognized. Enter or correct the set name before saving.');
+    }
   } catch(e) {
     status('OCR could not read the set name. You can enter it manually.');
   }
