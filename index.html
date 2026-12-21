@@ -61,6 +61,8 @@
     <input id="setName" autocomplete="off" placeholder="Set ID/name recognition will try to identify the set">
     <label for="ocr">OCR text (for troubleshooting)</label>
     <input id="ocr" autocomplete="off" placeholder="Captured card text">
+    <label style="display:flex;align-items:center;gap:9px;font-size:15px;color:#18202a"><input id="autoSave" type="checkbox" checked style="width:auto;transform:scale(1.2)"> Auto-save when code and set are recognized</label>
+    <p class="hint">Auto-save pauses for manual review if the set name is not recognized. You can still edit the fields and save manually.</p>
     <button id="save" disabled>Save to Google Sheets</button>
     <button id="refresh" class="secondary">Refresh totals</button>
   </section>
@@ -72,7 +74,7 @@ const video = document.getElementById('video');
 const canvas = document.getElementById('canvas');
 const ctx = canvas.getContext('2d', {willReadFrequently:true});
 const statusEl = document.getElementById('status');
-let stream = null, scanning = false, busy = false, lastCode = '', lastSeenAt = 0, audioCtx = null;
+let stream = null, scanning = false, busy = false, lastCode = '', qrAbsentSince = 0, audioCtx = null;
 const savedApiUrl = localStorage.getItem('pokemonScannerApiUrl') || '';
 document.getElementById('apiUrl').value = savedApiUrl;
 document.getElementById('apiUrl').addEventListener('change', () => { localStorage.setItem('pokemonScannerApiUrl', document.getElementById('apiUrl').value.trim()); refreshStats(); });
@@ -197,7 +199,7 @@ async function runOCR() {
     const identified = identifySet(text);
     if (identified.name !== 'Review needed') {
       document.getElementById('setName').value = identified.name;
-      status('Set identified by ' + identified.method + '. Check it before saving.');
+      status('Set identified by ' + identified.method + '.');
     } else {
       document.getElementById('setName').value = 'Review needed';
       status('Set not recognized. Enter or correct the set name before saving.');
@@ -213,16 +215,28 @@ function scanFrame() {
   const frame = ctx.getImageData(0,0,canvas.width,canvas.height);
   const qr = jsQR(frame.data, frame.width, frame.height, {inversionAttempts:'attemptBoth'});
   if (qr && qr.data) {
+    qrAbsentSince = 0;
     const code = parseCode(qr.data);
-    const now = Date.now();
-    if (code && (code !== lastCode || now - lastSeenAt > 5000)) {
-      lastCode = code; lastSeenAt = now; busy = true;
+    if (code && code !== lastCode) {
+      lastCode = code; busy = true;
       document.getElementById('code').value = code;
       document.getElementById('save').disabled = false;
       beep();
       status('QR found. Reading the full card…');
-      runOCR().finally(() => { busy = false; });
+      runOCR().then(async () => {
+        const setValue = document.getElementById('setName').value.trim();
+        if (document.getElementById('autoSave').checked && setValue && setValue !== 'Review needed') {
+          await saveCurrentCard(true);
+        } else {
+          document.getElementById('save').disabled = false;
+          if (document.getElementById('autoSave').checked) status('Set needs review. Correct the set name, then tap Save.');
+          else status('Card ready. Review it, then tap Save.');
+        }
+      }).catch(() => { document.getElementById('save').disabled = false; }).finally(() => { busy = false; });
     }
+  } else {
+    if (!qrAbsentSince) qrAbsentSince = Date.now();
+    if (lastCode && Date.now() - qrAbsentSince > 1200) lastCode = '';
   }
   requestAnimationFrame(scanFrame);
 }
@@ -263,22 +277,37 @@ function callApi(params) {
     document.body.appendChild(script);
   });
 }
-document.getElementById('save').onclick = async () => {
+async function saveCurrentCard(auto = false) {
   const code = document.getElementById('code').value.trim();
+  const setName = document.getElementById('setName').value.trim();
   if (!code) return;
+  if (auto && (!setName || setName === 'Review needed')) {
+    status('Set needs review. Correct it, then tap Save.');
+    document.getElementById('save').disabled = false;
+    return;
+  }
   document.getElementById('save').disabled = true;
-  status('Saving to Google Sheets…');
+  status(auto ? 'Auto-saving to Google Sheets…' : 'Saving to Google Sheets…');
   try {
-    const res = await callApi({action:'save', code, setName:document.getElementById('setName').value, ocrText:document.getElementById('ocr').value});
+    const res = await callApi({action:'save', code, setName, ocrText:document.getElementById('ocr').value});
     if (!res.ok) throw new Error(res.error || 'Save failed.');
-    if (res.duplicate) { document.getElementById('dupes').textContent = Number(document.getElementById('dupes').textContent)+1; status('Duplicate detected — not added.'); }
-    else { status('Saved successfully. Ready for the next card.'); }
+    if (res.duplicate) {
+      document.getElementById('dupes').textContent = Number(document.getElementById('dupes').textContent)+1;
+      status('Duplicate detected — not added. Ready for the next card.');
+    } else {
+      status(auto ? 'Automatically saved! Ready for the next card.' : 'Saved successfully. Ready for the next card.');
+      if (auto) beep();
+    }
     document.getElementById('code').value = '';
     document.getElementById('setName').value = '';
     document.getElementById('ocr').value = '';
-    refreshStats(); lastCode = '';
-  } catch(err) { status('Save failed: ' + err.message); document.getElementById('save').disabled = false; }
-};
+    refreshStats();
+  } catch(err) {
+    status('Save failed: ' + err.message);
+    document.getElementById('save').disabled = false;
+  }
+}
+document.getElementById('save').onclick = () => saveCurrentCard(false);
 function refreshStats() {
   if (!document.getElementById('apiUrl').value.trim()) return;
   callApi({action:'stats'}).then(s => {
