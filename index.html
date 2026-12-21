@@ -149,23 +149,57 @@ function identifySet(text) {
   }
   return {name: 'Review needed', method: 'not recognized'};
 }
+function makeEnhancedCrop(source, x, y, w, h) {
+  const c = document.createElement('canvas');
+  const sx = Math.max(0, Math.floor(source.width * x));
+  const sy = Math.max(0, Math.floor(source.height * y));
+  const sw = Math.max(1, Math.floor(source.width * w));
+  const sh = Math.max(1, Math.floor(source.height * h));
+  // Upscale small printed text so OCR has more pixels to work with.
+  c.width = sw * 3; c.height = sh * 3;
+  const cctx = c.getContext('2d', {willReadFrequently:true});
+  cctx.imageSmoothingEnabled = true;
+  cctx.imageSmoothingQuality = 'high';
+  cctx.drawImage(source, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  const img = cctx.getImageData(0, 0, c.width, c.height);
+  for (let i = 0; i < img.data.length; i += 4) {
+    const gray = 0.299 * img.data[i] + 0.587 * img.data[i+1] + 0.114 * img.data[i+2];
+    const contrast = Math.max(0, Math.min(255, (gray - 128) * 1.45 + 128));
+    img.data[i] = img.data[i+1] = img.data[i+2] = contrast;
+  }
+  cctx.putImageData(img, 0, 0);
+  return c;
+}
 async function runOCR() {
   if (!video.videoWidth) return;
   status('Reading card text…');
   canvas.width = video.videoWidth; canvas.height = video.videoHeight;
-  ctx.drawImage(video,0,0);
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
   try {
-    const result = await Tesseract.recognize(canvas, 'eng');
-    const text = result.data.text || '';
-    document.getElementById('ocr').value = text.replace(/\s+/g,' ').trim().slice(0,1000);
+    // OCR the full frame plus targeted crops. The first crop targets the
+    // small set ID above/right of the QR code; the second targets the
+    // printed expansion name near the bottom of the card.
+    const regions = [
+      {label:'full', image:canvas},
+      {label:'set ID area', image:makeEnhancedCrop(canvas, 0.42, 0.28, 0.52, 0.52)},
+      {label:'printed set name area', image:makeEnhancedCrop(canvas, 0.25, 0.48, 0.70, 0.48)}
+    ];
+    const texts = [];
+    for (const region of regions) {
+      const result = await Tesseract.recognize(region.image, 'eng', {
+        logger: m => { if (m.status === 'recognizing text') status('Reading ' + region.label + '…'); }
+      });
+      const value = (result.data.text || '').trim();
+      if (value) texts.push('[' + region.label + '] ' + value);
+    }
+    const text = texts.join(' | ');
+    document.getElementById('ocr').value = text.replace(/\s+/g, ' ').trim().slice(0, 1000);
     const identified = identifySet(text);
     if (identified.name !== 'Review needed') {
       document.getElementById('setName').value = identified.name;
       status('Set identified by ' + identified.method + '. Check it before saving.');
     } else {
-      if (!document.getElementById('setName').value) {
-        document.getElementById('setName').value = identified.name;
-      }
+      document.getElementById('setName').value = 'Review needed';
       status('Set not recognized. Enter or correct the set name before saving.');
     }
   } catch(e) {
